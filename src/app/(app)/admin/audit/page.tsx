@@ -17,6 +17,15 @@ const str = (v: string | string[] | undefined) => (typeof v === "string" && v.tr
 /** "2026-10-31" → "2026-11-01" (calendar arithmetic, no time zone involved). */
 const nextDay = (key: string) => new Date(Date.parse(`${key}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 
+/** This company's owners and the platform owners (who work in any company as an owner). */
+async function ownerIds(companyId: string) {
+  const rows = await rootDb.user.findMany({
+    where: { OR: [{ memberships: { some: { companyId, role: "OWNER" } } }, { platformRole: "OWNER" }] },
+    select: { id: true },
+  });
+  return rows.map((r) => r.id);
+}
+
 export default async function AuditPage({ searchParams }: PageProps<"/admin/audit">) {
   const me = await requireUser("audit.view");
   const sp = await searchParams;
@@ -40,6 +49,9 @@ export default async function AuditPage({ searchParams }: PageProps<"/admin/audi
     };
   }
   if (params.q) where.details = { contains: params.q, mode: "insensitive" };
+  // Owners' own changes are private to owners: admins (and anyone else allowed here) never see what an owner did.
+  const hidden = me.role === "OWNER" || me.role === "ARCHIVE" ? [] : await ownerIds(me.company.id);
+  if (hidden.length) where.AND = [{ OR: [{ userId: null }, { userId: { notIn: hidden } }] }];
 
   // Entity counts respect every filter except the entity itself, so the pills stay meaningful.
   const { entity: _entity, ...whereNoEntity } = where; // eslint-disable-line @typescript-eslint/no-unused-vars
@@ -51,10 +63,10 @@ export default async function AuditPage({ searchParams }: PageProps<"/admin/audi
     pageRows(requested),
     db.auditLog.count({ where }),
     db.auditLog.groupBy({ by: ["entity"], where: whereNoEntity, _count: true, orderBy: { _count: { entity: "desc" } } }),
-    db.auditLog.groupBy({ by: ["action"], _count: true, orderBy: { action: "asc" } }),
+    db.auditLog.groupBy({ by: ["action"], where: hidden.length ? { AND: where.AND } : undefined, _count: true, orderBy: { action: "asc" } }),
     // People who changed something in THIS company (users are global; never list them unfiltered).
-    rootDb.user.findMany({ where: { audits: { some: { companyId: me.company.id } } }, orderBy: { name: "asc" }, select: { id: true, name: true } }),
-    db.auditLog.count({ where: { createdAt: { gte: daysAgo(1) } } }),
+    rootDb.user.findMany({ where: { id: { notIn: hidden }, audits: { some: { companyId: me.company.id } } }, orderBy: { name: "asc" }, select: { id: true, name: true } }),
+    db.auditLog.count({ where: { createdAt: { gte: daysAgo(1) }, AND: where.AND } }),
   ]);
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   // A page past the end (old link, hand-edited URL, narrower filter) shows the last page instead of an empty one.
